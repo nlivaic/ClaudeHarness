@@ -1,0 +1,169 @@
+﻿using Anthropic.Exceptions;
+using Anthropic.Foundry;
+using Anthropic.Models.Messages;
+
+const string SystemPrompt =
+    "You are a coding assistant inside a C# console harness. You can inspect and modify the " +
+    "user's project with tools. Look before you change: read files before overwriting them. " +
+    "The user approves every write and command; if they deny one, respect their reason and adapt.";
+const int MaxIterations = 10; // safety cap so a confused model can't loop forever (and burn money)
+
+var deployment = Environment.GetEnvironmentVariable("CLAUDE_DEPLOYMENT")!;
+var client = new AnthropicFoundryClient(DefaultAnthropicFoundryCredentials.FromEnv()!);
+List<MessageParam> history = [];
+HashSet<string> alwaysAllowed = [];
+
+Console.WriteLine($"Chatting with {deployment}. Commands: /reset, /exit\n");
+
+while (true)
+{
+    Console.ForegroundColor = ConsoleColor.Cyan;
+    Console.Write("<you> ");
+    Console.ResetColor();
+
+    var input = Console.ReadLine();
+    if (input is null || input.Trim() == "/exit")
+    {
+        break;
+    }
+    if (string.IsNullOrWhiteSpace(input))
+    {
+        continue;
+    }
+    if (input.Trim() == "/reset")
+    {
+        history.Clear();
+        Console.WriteLine("Conversation history cleared.");
+        continue;
+    }
+    var checkpoint = history.Count;
+    history.Add(new UserMessageParam { Content = input });
+
+    try
+    {
+        await RunAgentTurn();
+    }
+    catch (AnthropicApiException ex)
+    {
+        // Roll back the user turn so history stays valid (user/assistant alternating).
+
+        history.RemoveAt(history.Count - 1);
+        Console.ForegroundColor = ConsoleColor.Red;
+        Console.WriteLine($"\n[API error: {ex.Message}]");
+        Console.ResetColor();
+    }
+}
+
+async Task RunAgentTurn()
+{
+    for (var i = 0; i < MaxIterations; i++)
+    {
+        var response = await client.Messages.Create(new MessageCreateParams
+        {
+            Model = deployment,
+            MaxTokens = 4096,
+            System = SystemPrompt,
+            Messages = history,
+            Tools = [.. Tools.Definitions],
+        });
+
+        // 1) Echo Claude's turn into history EXACTLY — text AND tool_use blocks.
+        List<ContentBlockParam> assistantBlocks = [];
+        List<ToolUseBlock> toolCalls = [];
+
+        foreach (var block in response.Content)
+        {
+            if (block.TryPickText(out var text))
+            {
+                Console.WriteLine($"claude> {text.Text}");
+                assistantBlocks.Add(new TextBlockParam { Text = text.Text });
+            }
+            else if (block.TryPickToolUse(out var toolUse))
+            {
+                toolCalls.Add(toolUse);
+                assistantBlocks.Add(new ToolUseBlockParam
+                {
+                    ID = toolUse.ID,
+                    Name = toolUse.Name,
+                    Input = toolUse.Input,
+                });
+            }
+        }
+        history.Add(new AssistantMessageParam { Content = assistantBlocks });
+
+        Console.WriteLine($"   [stop: {response.StopReason}, in: {response.Usage.InputTokens}, out: {response.Usage.OutputTokens}]");
+
+        // 2) No tool calls → Claude is done with this turn.
+        if (toolCalls.Count == 0) { Console.WriteLine(); return; }
+
+        // 3) Run every requested tool; send ALL results back in ONE user turn.
+        List<ContentBlockParam> results = [];
+        foreach (var call in toolCalls)
+        {
+            Console.ForegroundColor = ConsoleColor.DarkYellow;
+            Console.WriteLine($"   ⚙ {call.Name}({string.Join(", ", call.Input.Select(kv => $"{kv.Key}={kv.Value}"))})");
+            Console.ResetColor();
+            string output;
+            bool isError;
+            var (approved, reason) = Approve(call);
+            if (approved)
+            {
+                (output, isError) = Tools.Execute(call.Name, call.Input);
+            }
+            else
+            {
+                output = "User denied this action." + (string.IsNullOrWhiteSpace(reason) ? "" : $" Reason: {reason}");
+                isError = true;
+                Console.WriteLine("   ✗ denied");
+            }
+            results.Add(new ToolResultBlockParam
+            {
+                ToolUseID = call.ID,   // must match the tool_use id
+                Content = output,
+                IsError = isError,
+            });
+        }
+        history.Add(new UserMessageParam { Content = results });
+        // loop → Claude sees the results and continues
+    }
+
+    Console.WriteLine($"[stopped after {MaxIterations} iterations]\n");
+}
+
+(bool Approved, string? Reason) Approve(ToolUseBlock call)
+{
+    if (!Tools.NeedsApproval.Contains(call.Name) || alwaysAllowed.Contains(call.Name))
+        return (true, null);
+
+    Console.ForegroundColor = ConsoleColor.Yellow;
+    Console.WriteLine($"\n   ⚠ Claude wants to run {call.Name}:");
+    Console.ResetColor();
+
+    if (call.Name == "write_file")
+    {
+        var path = call.Input["path"].GetString();
+        var content = call.Input["content"].GetString() ?? "";
+        var lines = content.Split('\n');
+        Console.WriteLine($"     path: {path}  ({lines.Length} lines)");
+        foreach (var line in lines.Take(15)) Console.WriteLine($"     │ {line}");
+        if (lines.Length > 15) Console.WriteLine($"     │ … {lines.Length - 15} more lines");
+    }
+    else if (call.Name == "run_command")
+    {
+        Console.WriteLine($"     $ {call.Input["command"].GetString()}");
+    }
+
+    while (true)
+    {
+        Console.Write("   Allow? [y]es / [n]o / [a]lways for this tool: ");
+        var answer = (Console.ReadLine() ?? "n").Trim().ToLowerInvariant();
+        switch (answer)
+        {
+            case "y": return (true, null);
+            case "a": alwaysAllowed.Add(call.Name); return (true, null);
+            case "n":
+                Console.Write("   Reason for Claude (optional): ");
+                return (false, Console.ReadLine());
+        }
+    }
+}

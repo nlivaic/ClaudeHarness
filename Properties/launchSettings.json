@@ -1,0 +1,12 @@
+{
+    "profiles": {
+      "ClaudeHarness": {
+        "commandName": "Project",
+        "environmentVariables": {
+          "ANTHROPIC_FOUNDRY_API_KEY": "",
+          "ANTHROPIC_FOUNDRY_RESOURCE": "",
+          "CLAUDE_DEPLOYMENT": ""
+        }
+      }
+    }
+  }
