@@ -1,6 +1,7 @@
 ﻿using Anthropic.Exceptions;
 using Anthropic.Foundry;
 using Anthropic.Models.Messages;
+using ClaudeHarness;
 
 const string SystemPrompt =
     "You are a coding assistant inside a C# console harness. You can inspect and modify the " +
@@ -12,8 +13,9 @@ var deployment = Environment.GetEnvironmentVariable("CLAUDE_DEPLOYMENT")!;
 var client = new AnthropicFoundryClient(DefaultAnthropicFoundryCredentials.FromEnv()!);
 List<MessageParam> history = [];
 HashSet<string> alwaysAllowed = [];
+var usage = new UsageTracker();
 
-Console.WriteLine($"Chatting with {deployment}. Commands: /reset, /exit\n");
+Console.WriteLine($"Chatting with {deployment}. Commands: /reset, /stats, /exit\n");
 
 while (true)
 {
@@ -34,6 +36,23 @@ while (true)
     {
         history.Clear();
         Console.WriteLine("Conversation history cleared.");
+        continue;
+    }
+    if (input.Trim() == "/stats")
+    {
+        usage.PrintStats();
+        continue;
+    }
+    if (input.Trim() == "/tokens")
+    {
+        var count = await client.Messages.CountTokens(new MessageCountTokensParams
+        {
+            Model = deployment,
+            System = SystemPrompt,
+            Messages = history,
+            Tools = [.. Tools.Definitions],
+        });
+        Console.WriteLine($"History would cost {count.InputTokens:N0} input tokens.\n");
         continue;
     }
     var checkpoint = history.Count;
@@ -65,6 +84,7 @@ async Task RunAgentTurn()
             System = SystemPrompt,
             Messages = history,
             Tools = [.. Tools.Definitions],
+            CacheControl = new CacheControlEphemeral()
         });
 
         // 1) Echo Claude's turn into history EXACTLY — text AND tool_use blocks.
@@ -91,7 +111,8 @@ async Task RunAgentTurn()
         }
         history.Add(new AssistantMessageParam { Content = assistantBlocks });
 
-        Console.WriteLine($"   [stop: {response.StopReason}, in: {response.Usage.InputTokens}, out: {response.Usage.OutputTokens}]");
+        Console.WriteLine($"   [stop: {response.StopReason}]");
+        usage.Record(response.Usage);
 
         // 2) No tool calls → Claude is done with this turn.
         if (toolCalls.Count == 0) { Console.WriteLine(); return; }

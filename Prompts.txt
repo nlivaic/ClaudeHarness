@@ -1,0 +1,4 @@
+﻿Hi my name is Ivan.
+Read all the files in the current directory and make a summary.
+Now read .dll files as well.
+What is my name?
