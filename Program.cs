@@ -13,6 +13,8 @@ var deployment = Environment.GetEnvironmentVariable("CLAUDE_DEPLOYMENT")!;
 var client = new AnthropicFoundryClient(DefaultAnthropicFoundryCredentials.FromEnv()!);
 List<MessageParam> history = [];
 HashSet<string> alwaysAllowed = [];
+List<int> turnStarts = [];          // index in history where each user turn begins
+const long ContextBudget = 20_000;  // deliberately low so you can see it happen
 var usage = new UsageTracker();
 
 Console.WriteLine($"Chatting with {deployment}. Commands: /reset, /stats, /exit\n");
@@ -55,18 +57,19 @@ while (true)
         Console.WriteLine($"History would cost {count.InputTokens:N0} input tokens.\n");
         continue;
     }
+    if (usage.LastContextSize > ContextBudget) TrimHistory();
     var checkpoint = history.Count;
+    turnStarts.Add(checkpoint);
     history.Add(new UserMessageParam { Content = input });
-
     try
     {
         await RunAgentTurn();
     }
     catch (AnthropicApiException ex)
     {
-        // Roll back the user turn so history stays valid (user/assistant alternating).
-
-        history.RemoveAt(history.Count - 1);
+        // Roll back the WHOLE turn: the user message plus every assistant/tool_result pair the loop added.
+        history.RemoveRange(checkpoint, history.Count - checkpoint);
+        turnStarts.RemoveAt(turnStarts.Count - 1);
         Console.ForegroundColor = ConsoleColor.Red;
         Console.WriteLine($"\n[API error: {ex.Message}]");
         Console.ResetColor();
@@ -187,4 +190,18 @@ async Task RunAgentTurn()
                 return (false, Console.ReadLine());
         }
     }
+}
+
+void TrimHistory()
+{
+    // First turn start at or past the midpoint = drop roughly the older half.
+    var cut = turnStarts.FirstOrDefault(i => i >= history.Count / 2);
+    if (cut <= 0) return;             // nothing safe to cut (e.g. one huge turn)
+
+    history.RemoveRange(0, cut);
+    turnStarts = turnStarts.Where(i => i >= cut).Select(i => i - cut).ToList();
+
+    Console.ForegroundColor = ConsoleColor.Magenta;
+    Console.WriteLine($"   [trimmed {cut} messages; history now {history.Count}]");
+    Console.ResetColor();
 }
