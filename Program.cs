@@ -17,7 +17,7 @@ List<int> turnStarts = [];          // index in history where each user turn beg
 const long ContextBudget = 20_000;  // deliberately low so you can see it happen
 var usage = new UsageTracker();
 
-Console.WriteLine($"Chatting with {deployment}. Commands: /reset, /stats, /exit\n");
+Console.WriteLine($"Chatting with {deployment}. Commands: /reset, /stats, /tokens, /compact, /exit\n");
 
 while (true)
 {
@@ -57,7 +57,15 @@ while (true)
         Console.WriteLine($"History would cost {count.InputTokens:N0} input tokens.\n");
         continue;
     }
-    if (usage.LastContextSize > ContextBudget) TrimHistory();
+    if (input.Trim() == "/compact")
+    {
+        await CompactHistory();
+        continue;
+    }
+    if (usage.LastContextSize > ContextBudget)
+    {
+        await CompactHistory();
+    }
     var checkpoint = history.Count;
     turnStarts.Add(checkpoint);
     history.Add(new UserMessageParam { Content = input });
@@ -203,5 +211,49 @@ void TrimHistory()
 
     Console.ForegroundColor = ConsoleColor.Magenta;
     Console.WriteLine($"   [trimmed {cut} messages; history now {history.Count}]");
+    Console.ResetColor();
+}
+
+async Task CompactHistory()
+{
+    var cut = turnStarts.FirstOrDefault(i => i >= history.Count / 2);
+    if (cut <= 0) return;
+
+    // Old part + a request to summarize it. (history[cut-1] is the end of a turn, so a user message fits next.)
+    List<MessageParam> toSummarize = [.. history.Take(cut)];
+    toSummarize.Add(new UserMessageParam
+    {
+        Content =
+        "Summarize our conversation so far for your own future reference. Do not call any tools. " +
+        "Keep: my goals and preferences, decisions made, files read or changed (with key facts about them), " +
+        "commands run and their outcomes, and any unfinished tasks. Be concise but specific."
+    });
+
+    var response = await client.Messages.Create(new MessageCreateParams
+    {
+        Model = deployment,
+        MaxTokens = 2048,
+        System = SystemPrompt,
+        Messages = toSummarize,
+        Tools = [.. Tools.Definitions],          // same prefix → cache hit
+        CacheControl = new CacheControlEphemeral(),
+    });
+    usage.Record(response.Usage);
+
+    var summary = string.Join("\n", response.Content
+        .Select(b => b.TryPickText(out var t) ? t.Text : null)
+        .Where(t => t is not null));
+
+    history.RemoveRange(0, cut);
+    history.InsertRange(0,
+    [
+        new UserMessageParam { Content = $"[Summary of our earlier conversation]\n{summary}" },
+        new AssistantMessageParam { Content = "Understood. I'll continue from that summary." },
+    ]);
+    // Shift turn indexes: removed `cut`, inserted 2. The summary pair is a valid cut point too.
+    turnStarts = [0, .. turnStarts.Where(i => i >= cut).Select(i => i - cut + 2)];
+
+    Console.ForegroundColor = ConsoleColor.Magenta;
+    Console.WriteLine($"   [compacted {cut} messages into a summary]\n   {summary.Replace("\n", "\n   ")}\n");
     Console.ResetColor();
 }
