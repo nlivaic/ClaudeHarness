@@ -2,6 +2,10 @@
 
 This is a simple C# harness for testing the Claude API. It allows you to run a conversation with the model, including tool calls, and tracks usage statistics. It also compacts the context to stay within the model's context window. Besides tool calls, it can also run arbitrary commands and has a basic permission system where it asks the user if they allow a certain command to be executed. It should be able to run on both Powershell and Bash, but I haven't tested it on Bash.
 
+## How to get it running
+
+It's meant to run against a Claude Foundry deployment. Open `launchSettings.json` and provide API key, resource name and deployment name. You can get these from the Foundry portal.
+
 ## Next steps
 
 ### Fixes and hardening
