@@ -1,7 +1,4 @@
 ﻿using Anthropic.Models.Messages;
-using System;
-using System.Collections.Generic;
-using System.Text;
 
 namespace ClaudeHarness;
 
@@ -17,13 +14,11 @@ public class UsageTracker
     public int Calls;
     public long LastContextSize;   // total input tokens of the most recent call
 
-    public void Record(Usage u)
-    {
-        long input = u.InputTokens;
-        long write = u.CacheCreationInputTokens ?? 0;
-        long read = u.CacheReadInputTokens ?? 0;
-        long output = u.OutputTokens;
+    public void Record(Usage u) =>
+        Record(u.InputTokens, u.CacheCreationInputTokens ?? 0, u.CacheReadInputTokens ?? 0, u.OutputTokens);
 
+    public void Record(long input, long write, long read, long output)
+    {
         TotalInput += input;
         TotalCacheWrite += write;
         TotalCacheRead += read;

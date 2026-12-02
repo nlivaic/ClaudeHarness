@@ -2,6 +2,8 @@
 using Anthropic.Foundry;
 using Anthropic.Models.Messages;
 using ClaudeHarness;
+using System.Text;
+using System.Text.Json;
 
 const string SystemPrompt =
     "You are a coding assistant inside a C# console harness. You can inspect and modify the " +
@@ -40,11 +42,13 @@ while (true)
         Console.WriteLine("Conversation history cleared.");
         continue;
     }
+    // Tells user what the session has used so far.
     if (input.Trim() == "/stats")
     {
         usage.PrintStats();
         continue;
     }
+    // Tells user how big the next request will be.
     if (input.Trim() == "/tokens")
     {
         var count = await client.Messages.CountTokens(new MessageCountTokensParams
@@ -73,7 +77,7 @@ while (true)
     {
         await RunAgentTurn();
     }
-    catch (AnthropicApiException ex)
+    catch (AnthropicException ex)
     {
         // Roll back the WHOLE turn: the user message plus every assistant/tool_result pair the loop added.
         history.RemoveRange(checkpoint, history.Count - checkpoint);
@@ -88,42 +92,12 @@ async Task RunAgentTurn()
 {
     for (var i = 0; i < MaxIterations; i++)
     {
-        var response = await client.Messages.Create(new MessageCreateParams
-        {
-            Model = deployment,
-            MaxTokens = 4096,
-            System = SystemPrompt,
-            Messages = history,
-            Tools = [.. Tools.Definitions],
-            CacheControl = new CacheControlEphemeral()
-        });
+        var result = await StreamCall();
+        usage.Record(result.Input, result.CacheWrite, result.CacheRead, result.Output);
+        history.Add(new AssistantMessageParam { Content = result.AssistantBlocks });
 
-        // 1) Echo Claude's turn into history EXACTLY — text AND tool_use blocks.
-        List<ContentBlockParam> assistantBlocks = [];
-        List<ToolUseBlock> toolCalls = [];
-
-        foreach (var block in response.Content)
-        {
-            if (block.TryPickText(out var text))
-            {
-                Console.WriteLine($"claude> {text.Text}");
-                assistantBlocks.Add(new TextBlockParam { Text = text.Text });
-            }
-            else if (block.TryPickToolUse(out var toolUse))
-            {
-                toolCalls.Add(toolUse);
-                assistantBlocks.Add(new ToolUseBlockParam
-                {
-                    ID = toolUse.ID,
-                    Name = toolUse.Name,
-                    Input = toolUse.Input,
-                });
-            }
-        }
-        history.Add(new AssistantMessageParam { Content = assistantBlocks });
-
-        Console.WriteLine($"   [stop: {response.StopReason}]");
-        usage.Record(response.Usage);
+        if (result.ToolCalls.Count == 0) { Console.WriteLine(); return; }
+        var toolCalls = result.ToolCalls;
 
         // 2) No tool calls → Claude is done with this turn.
         if (toolCalls.Count == 0) { Console.WriteLine(); return; }
@@ -162,7 +136,87 @@ async Task RunAgentTurn()
     Console.WriteLine($"[stopped after {MaxIterations} iterations]\n");
 }
 
-(bool Approved, string? Reason) Approve(ToolUseBlock call)
+async Task<StreamResult> StreamCall()
+{
+    var parameters = new MessageCreateParams
+    {
+        Model = deployment,
+        MaxTokens = 8192,
+        System = SystemPrompt,
+        Messages = history,
+        Tools = [.. Tools.Definitions],
+        CacheControl = new CacheControlEphemeral(),
+    };
+
+    List<ContentBlockParam> blocks = [];
+    List<ToolCall> toolCalls = [];
+    long input = 0, write = 0, read = 0, output = 0;
+
+    // State of the block currently being streamed.
+    bool isTool = false;
+    string toolId = "", toolName = "";
+    var text = new StringBuilder();
+    var json = new StringBuilder();
+
+    await foreach (var evt in client.Messages.CreateStreaming(parameters))
+    {
+        if (evt.TryPickStart(out var start))                      // message_start
+        {
+            var u = start.Message.Usage;
+            input = u.InputTokens;
+            write = u.CacheCreationInputTokens ?? 0;
+            read  = u.CacheReadInputTokens ?? 0;
+        }
+        else if (evt.TryPickContentBlockStart(out var blockStart)) // content_block_start
+        {
+            text.Clear(); json.Clear();
+            isTool = blockStart.ContentBlock.TryPickToolUse(out var tu);
+            if (isTool)
+            {
+                toolId = tu!.ID; toolName = tu.Name;
+                Console.ForegroundColor = ConsoleColor.DarkYellow;
+                Console.WriteLine($"   … preparing {toolName}");
+                Console.ResetColor();
+            }
+            else Console.Write("claude> ");
+        }
+        else if (evt.TryPickContentBlockDelta(out var delta))      // content_block_delta
+        {
+            if (delta.Delta.TryPickText(out var t))
+            {
+                Console.Write(t.Text);                             // live output
+                text.Append(t.Text);
+            }
+            else if (delta.Delta.TryPickInputJson(out var j))
+            {
+                json.Append(j.PartialJson);                        // partial JSON — just collect
+            }
+        }
+        else if (evt.TryPickContentBlockStop(out _))               // content_block_stop
+        {
+            if (isTool)
+            {
+                var raw = json.Length == 0 ? "{}" : json.ToString();  // no-arg tools send nothing
+                var args = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(raw)!;
+                toolCalls.Add(new ToolCall(toolId, toolName, args));
+                blocks.Add(new ToolUseBlockParam { ID = toolId, Name = toolName, Input = args });
+            }
+            else
+            {
+                Console.WriteLine();
+                if (text.Length > 0) blocks.Add(new TextBlockParam { Text = text.ToString() });
+            }
+        }
+        else if (evt.TryPickDelta(out var messageDelta))            // message_delta
+        {
+            output = messageDelta.Usage.OutputTokens;
+        }
+    }
+
+    return new StreamResult(blocks, toolCalls, input, write, read, output);
+}
+
+(bool Approved, string? Reason) Approve(ToolCall call)
 {
     if (!Tools.NeedsApproval.Contains(call.Name) || alwaysAllowed.Contains(call.Name))
         return (true, null);
@@ -257,3 +311,8 @@ async Task CompactHistory()
     Console.WriteLine($"   [compacted {cut} messages into a summary]\n   {summary.Replace("\n", "\n   ")}\n");
     Console.ResetColor();
 }
+
+record ToolCall(string ID, string Name, IReadOnlyDictionary<string, JsonElement> Input);
+
+record StreamResult(List<ContentBlockParam> AssistantBlocks, List<ToolCall> ToolCalls,
+                    long Input, long CacheWrite, long CacheRead, long Output);
